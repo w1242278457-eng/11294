@@ -36,6 +36,7 @@ class ReplyBox extends React.Component {
     this.handleClick = this.handleClick.bind(this);
     this.handleReply = this.handleReply.bind(this);
     this.changeStickyStatus = this.changeStickyStatus.bind(this);
+    this._isRequesting = false;
     this.state = {
       classes: props,
       topicId: this.props.topic.id,
@@ -58,6 +59,8 @@ class ReplyBox extends React.Component {
         id: 0,
         username: "",
       },
+      isLoading: false,
+      error: null,
     };
     const params = new URLSearchParams(this.props.location.search);
     this.state.p = params.get("p");
@@ -116,47 +119,114 @@ class ReplyBox extends React.Component {
   }
 
   jumpToTargetPage(targetReply) {
-    ReplyBackend.getRepliesOfTopic(this.state.topicId).then((res) => {
-      let found = false;
-      res.data.map((reply, i) => {
-        if (reply.id === targetReply) {
-          found = true;
-          const targetPage = Math.ceil((i + 1) / this.state.limit);
-          ReplyBackend.getReplies(this.state.topicId, this.state.limit, targetPage, false).then((res) => {
-            this.setState(
-              {
-                replies: res?.data,
-                repliesNum: res?.data2[0],
-                page: res?.data2[1],
-                latestReplyTime: Setting.getPrettyDate(res?.data[res?.data.length - 1]?.createdTime),
-              },
-              () => {
-                document.getElementById("r_" + targetReply).scrollIntoView();
-              }
-            );
-          });
-        }
-      });
-      if (!found) {
-        this.getReplies(true);
-      }
+    if (this._isRequesting) {
+      return;
+    }
+    this._isRequesting = true;
+    this.setState({
+      isLoading: true,
+      error: null,
     });
+
+    ReplyBackend.getRepliesOfTopic(this.state.topicId)
+      .then((res) => {
+        let found = false;
+        let targetPage = 1;
+        res.data.map((reply, i) => {
+          if (reply.id === targetReply) {
+            found = true;
+            targetPage = Math.ceil((i + 1) / this.state.limit);
+          }
+        });
+        if (found) {
+          this.setState(
+            {
+              page: targetPage,
+            },
+            () => {
+              ReplyBackend.getReplies(this.state.topicId, this.state.limit, targetPage, false)
+                .then((res) => {
+                  this.setState(
+                    {
+                      replies: res?.data,
+                      repliesNum: res?.data2[0],
+                      page: res?.data2[1],
+                      latestReplyTime: Setting.getPrettyDate(res?.data[res?.data.length - 1]?.createdTime),
+                      isLoading: false,
+                      error: null,
+                    },
+                    () => {
+                      this.getMemberList();
+                      this._isRequesting = false;
+                      setTimeout(() => {
+                        const targetElement = document.getElementById("r_" + targetReply);
+                        if (targetElement) {
+                          targetElement.scrollIntoView();
+                        }
+                      }, 100);
+                    }
+                  );
+                })
+                .catch((err) => {
+                  this.setState({
+                    isLoading: false,
+                    error: err?.message || i18next.t("reply:Failed to load comments"),
+                  });
+                  this._isRequesting = false;
+                });
+            }
+          );
+        } else {
+          this._isRequesting = false;
+          this.setState({
+            isLoading: false,
+          });
+          this.getReplies(true);
+        }
+      })
+      .catch((err) => {
+        this.setState({
+          isLoading: false,
+          error: err?.message || i18next.t("reply:Failed to load comments"),
+        });
+        this._isRequesting = false;
+      });
   }
 
   getReplies(init) {
-    ReplyBackend.getReplies(this.state.topicId, this.state.limit, this.state.page, init).then((res) => {
-      this.setState(
-        {
-          replies: res?.data,
-          repliesNum: res?.data2[0],
-          page: res?.data2[1],
-          latestReplyTime: this.props.topic.lastReplyTime,
-        },
-        () => {
-          this.getMemberList();
-        }
-      );
+    if (this._isRequesting) {
+      return;
+    }
+    this._isRequesting = true;
+    this.setState({
+      isLoading: true,
+      error: null,
     });
+
+    ReplyBackend.getReplies(this.state.topicId, this.state.limit, this.state.page, init)
+      .then((res) => {
+        this.setState(
+          {
+            replies: res?.data,
+            repliesNum: res?.data2[0],
+            page: res?.data2[1],
+            latestReplyTime: this.props.topic.lastReplyTime,
+            isLoading: false,
+            error: null,
+          },
+          () => {
+            this.getMemberList();
+            this._isRequesting = false;
+          }
+        );
+      })
+      .catch((err) => {
+        this.setState({
+          isLoading: false,
+          error: err?.message || i18next.t("reply:Failed to load comments"),
+        });
+        this._isRequesting = false;
+      });
   }
 
   handleClick(e) {
@@ -407,6 +477,85 @@ class ReplyBox extends React.Component {
     return result;
   }
 
+  renderLoading() {
+    return (
+      <div className={`box ${this.props.topic.nodeId}`}>
+        <div className={`cell ${this.props.topic.nodeId}`}>
+          <div className="fr" style={{margin: "-3px -5px 0px 0px"}}>
+            {this.props.topic?.tags?.map((tag, i) => {
+              return (
+                <Link key={i} to={`/tag/${tag}`} className={`tag ${this.props.topic.nodeId}`}>
+                  <li className="fa fa-tag" />
+                  {tag}
+                </Link>
+              );
+            })}
+          </div>
+          <span className="gray">
+            <li className="fa fa-circle-o-notch fa-spin" /> &nbsp;
+            {i18next.t("loading:Data is loading...")} &nbsp;
+            {i18next.t("loading:Please wait patiently...")}
+          </span>
+        </div>
+        {this.state.replies.length > 0 ? (
+          <>
+            {Setting.PcBrowser ? this.showPageColumn() : null}
+            {this.state.replies?.map((reply, no) => {
+              return !(reply.deleted && reply.child === null) ? (
+                <div id={`r_${reply.id}`} className={`cell ${this.props.topic.nodeId}`} style={{opacity: 0.6}}>
+                  {this.renderNestedReply(reply, no, 0)}
+                </div>
+              ) : null;
+            })}
+            {this.showPageColumn()}
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
+  renderError() {
+    return (
+      <div className={`box ${this.props.topic.nodeId}`}>
+        <div className={`cell ${this.props.topic.nodeId}`}>
+          <div className="fr" style={{margin: "-3px -5px 0px 0px"}}>
+            {this.props.topic?.tags?.map((tag, i) => {
+              return (
+                <Link key={i} to={`/tag/${tag}`} className={`tag ${this.props.topic.nodeId}`}>
+                  <li className="fa fa-tag" />
+                  {tag}
+                </Link>
+              );
+            })}
+          </div>
+          <span className="gray">
+            <li className="fa fa-exclamation-circle" style={{color: "#e74c3c"}} /> &nbsp;
+            {this.state.error}
+            <a
+              onClick={() => this.getReplies(false)}
+              style={{marginLeft: "10px", color: "#4d90fe", cursor: "pointer"}}
+            >
+              {i18next.t("reply:Retry") || "Retry"}
+            </a>
+          </span>
+        </div>
+        {this.state.replies.length > 0 ? (
+          <>
+            {Setting.PcBrowser ? this.showPageColumn() : null}
+            {this.state.replies?.map((reply, no) => {
+              return !(reply.deleted && reply.child === null) ? (
+                <div id={`r_${reply.id}`} className={`cell ${this.props.topic.nodeId}`}>
+                  {this.renderNestedReply(reply, no, 0)}
+                </div>
+              ) : null;
+            })}
+            {this.showPageColumn()}
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
   renderReply() {
     return (
       <div className={`box ${this.props.topic.nodeId}`}>
@@ -445,11 +594,22 @@ class ReplyBox extends React.Component {
       return null;
     }
 
+    let commentsContent = null;
+    if (this.state.isLoading) {
+      commentsContent = this.renderLoading();
+    } else if (this.state.error) {
+      commentsContent = this.renderError();
+    } else if (this.state.replies.length === 0) {
+      commentsContent = <div id="no-comments-yet">{i18next.t("reply:No reply yet")}</div>;
+    } else {
+      commentsContent = this.renderReply();
+    }
+
     return (
       <div>
-        {this.state.replies.length === 0 ? <div id="no-comments-yet">{i18next.t("reply:No reply yet")}</div> : this.renderReply()}
+        {commentsContent}
         <div className={Setting.PcBrowser ? "sep20" : "sep5"} />
-        {this.state.replies.length === 0 ? (
+        {this.state.replies.length === 0 && !this.state.isLoading && !this.state.error ? (
           <div className="box">
             <div className="inner">
               {this.props.topic?.tags?.map((tag) => {
