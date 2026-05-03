@@ -36,7 +36,10 @@ class ReplyBox extends React.Component {
     this.handleClick = this.handleClick.bind(this);
     this.handleReply = this.handleReply.bind(this);
     this.changeStickyStatus = this.changeStickyStatus.bind(this);
+    this._isMounted = true;
     this._isRequesting = false;
+    this._currentRequestId = 0;
+    this._pendingPage = null;
     this.state = {
       classes: props,
       topicId: this.props.topic.id,
@@ -69,6 +72,10 @@ class ReplyBox extends React.Component {
     } else {
       this.state.page = parseInt(this.state.p);
     }
+  }
+
+  componentWillUnmount() {
+    this._isMounted = false;
   }
 
   componentDidMount() {
@@ -108,12 +115,10 @@ class ReplyBox extends React.Component {
       const params = new URLSearchParams(newProps.location.search);
       const page = params.get("p");
       if (page !== null) {
-        this.setState(
-          {
-            page: parseInt(page),
-          },
-          () => this.getReplies(false)
-        );
+        const parsedPage = parseInt(page);
+        if (!isNaN(parsedPage) && parsedPage !== this.state.page) {
+          this.getReplies(false, parsedPage);
+        }
       }
     }
   }
@@ -122,70 +127,60 @@ class ReplyBox extends React.Component {
     if (this._isRequesting) {
       return;
     }
+
+    const requestId = ++this._currentRequestId;
     this._isRequesting = true;
-    this.setState({
+
+    this._safeSetState({
       isLoading: true,
       error: null,
     });
 
     ReplyBackend.getRepliesOfTopic(this.state.topicId)
       .then((res) => {
+        if (requestId !== this._currentRequestId) {
+          this._isRequesting = false;
+          return;
+        }
+
+        const allReplies = res?.data || [];
         let found = false;
         let targetPage = 1;
-        res.data.map((reply, i) => {
-          if (reply.id === targetReply) {
+
+        for (let i = 0; i < allReplies.length; i++) {
+          if (allReplies[i]?.id === targetReply) {
             found = true;
             targetPage = Math.ceil((i + 1) / this.state.limit);
+            break;
           }
-        });
+        }
+
+        this._isRequesting = false;
+
         if (found) {
-          this.setState(
-            {
-              page: targetPage,
-            },
-            () => {
-              ReplyBackend.getReplies(this.state.topicId, this.state.limit, targetPage, false)
-                .then((res) => {
-                  this.setState(
-                    {
-                      replies: res?.data,
-                      repliesNum: res?.data2[0],
-                      page: res?.data2[1],
-                      latestReplyTime: Setting.getPrettyDate(res?.data[res?.data.length - 1]?.createdTime),
-                      isLoading: false,
-                      error: null,
-                    },
-                    () => {
-                      this.getMemberList();
-                      this._isRequesting = false;
-                      setTimeout(() => {
-                        const targetElement = document.getElementById("r_" + targetReply);
-                        if (targetElement) {
-                          targetElement.scrollIntoView();
-                        }
-                      }, 100);
-                    }
-                  );
-                })
-                .catch((err) => {
-                  this.setState({
-                    isLoading: false,
-                    error: err?.message || i18next.t("reply:Failed to load comments"),
-                  });
-                  this._isRequesting = false;
-                });
+          this.getReplies(false, targetPage);
+
+          setTimeout(() => {
+            if (this._isMounted) {
+              const targetElement = document.getElementById("r_" + targetReply);
+              if (targetElement) {
+                targetElement.scrollIntoView();
+              }
             }
-          );
+          }, 200);
         } else {
-          this._isRequesting = false;
-          this.setState({
+          this._safeSetState({
             isLoading: false,
           });
           this.getReplies(true);
         }
       })
       .catch((err) => {
-        this.setState({
+        if (requestId !== this._currentRequestId) {
+          return;
+        }
+
+        this._safeSetState({
           isLoading: false,
           error: err?.message || i18next.t("reply:Failed to load comments"),
         });
@@ -193,23 +188,48 @@ class ReplyBox extends React.Component {
       });
   }
 
-  getReplies(init) {
-    if (this._isRequesting) {
+  _safeSetState(stateUpdate, callback) {
+    if (!this._isMounted) {
       return;
     }
+    this.setState(stateUpdate, callback);
+  }
+
+  getReplies(init, targetPage = null) {
+    if (this._isRequesting) {
+      if (targetPage !== null && targetPage !== this.state.page) {
+        this._pendingPage = targetPage;
+      }
+      return;
+    }
+
+    const requestId = ++this._currentRequestId;
+    const pageToUse = targetPage !== null ? targetPage : this.state.page;
+
     this._isRequesting = true;
-    this.setState({
+    this._pendingPage = null;
+    this._safeSetState({
       isLoading: true,
       error: null,
+      ...(targetPage !== null ? {page: targetPage} : {}),
     });
 
-    ReplyBackend.getReplies(this.state.topicId, this.state.limit, this.state.page, init)
+    ReplyBackend.getReplies(this.state.topicId, this.state.limit, pageToUse, init)
       .then((res) => {
-        this.setState(
+        if (requestId !== this._currentRequestId) {
+          return;
+        }
+
+        const replies = res?.data || [];
+        const data2 = res?.data2 || [0, pageToUse];
+        const repliesNum = data2[0] || 0;
+        const returnedPage = data2[1] !== undefined ? data2[1] : pageToUse;
+
+        this._safeSetState(
           {
-            replies: res?.data,
-            repliesNum: res?.data2[0],
-            page: res?.data2[1],
+            replies: replies,
+            repliesNum: repliesNum,
+            page: returnedPage,
             latestReplyTime: this.props.topic.lastReplyTime,
             isLoading: false,
             error: null,
@@ -217,15 +237,39 @@ class ReplyBox extends React.Component {
           () => {
             this.getMemberList();
             this._isRequesting = false;
+
+            if (this._pendingPage !== null) {
+              const nextPage = this._pendingPage;
+              this._pendingPage = null;
+              setTimeout(() => {
+                if (this._isMounted) {
+                  this.getReplies(false, nextPage);
+                }
+              }, 0);
+            }
           }
         );
       })
       .catch((err) => {
-        this.setState({
+        if (requestId !== this._currentRequestId) {
+          return;
+        }
+
+        this._safeSetState({
           isLoading: false,
           error: err?.message || i18next.t("reply:Failed to load comments"),
         });
         this._isRequesting = false;
+
+        if (this._pendingPage !== null) {
+          const nextPage = this._pendingPage;
+          this._pendingPage = null;
+          setTimeout(() => {
+            if (this._isMounted) {
+              this.getReplies(false, nextPage);
+            }
+          }, 0);
+        }
       });
   }
 
@@ -335,12 +379,9 @@ class ReplyBox extends React.Component {
         url={this.state.url}
         defaultPageNum={this.state.limit}
         onChange={(page) => {
-          this.setState(
-            {
-              page: page,
-            },
-            () => this.getReplies(false)
-          );
+          if (page !== this.state.page) {
+            this.getReplies(false, page);
+          }
         }}
       />
     );
